@@ -61,6 +61,7 @@ pub(crate) enum Status {
 pub(crate) struct Row<'a> {
     pub(crate) id: &'a str,
     pub(crate) label: &'a str,
+    pub(crate) plan_type: Option<&'a str>,
     pub(crate) current_weight: u16,
     pub(crate) suggested_weight: Option<u16>,
     pub(crate) starts_at: Option<&'a str>,
@@ -128,6 +129,7 @@ pub(crate) fn rank<'a>(
                 } else {
                     &account.name
                 },
+                plan_type: account.plan_type.as_deref(),
                 current_weight: account.weight,
                 suggested_weight: match status {
                     Status::Expired => Some(policy.min_weight),

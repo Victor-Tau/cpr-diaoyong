@@ -2,20 +2,22 @@
 import { computed, onMounted, shallowRef, useTemplateRef } from 'vue'
 import { applyPreview, getOptions, queryPreview } from './api'
 import type { Options, Order, Preview } from './api'
+import MultiSelect from './MultiSelect.vue'
 import PreviewTable from './PreviewTable.vue'
 import SettingsDialog from './SettingsDialog.vue'
 
 const settingsDialog = useTemplateRef('settingsDialog')
 const options = shallowRef<Options>()
-const group = shallowRef('')
-const plan = shallowRef('plus')
+const groupIds = shallowRef<string[]>([])
+const planTypes = shallowRef(['plus'])
 const order = shallowRef<Order>('startsAt')
 const preview = shallowRef<Preview>()
 const selected = shallowRef<string[]>([])
 const pending = shallowRef<'load' | 'query' | 'apply'>()
 const failure = shallowRef('')
 const notice = shallowRef('')
-const canQuery = computed(() => Boolean(group.value && plan.value && !pending.value))
+const planOptions = computed(() => options.value?.planTypes.map(plan => ({ id: plan, name: plan })) ?? [])
+const canQuery = computed(() => Boolean(groupIds.value.length && planTypes.value.length && !pending.value))
 const canApply = computed(() => Boolean(preview.value?.previewId && selected.value.length && !pending.value))
 
 function clearPreview() {
@@ -29,11 +31,12 @@ async function load() {
   pending.value = 'load'
   failure.value = ''
   try {
-    options.value = await getOptions()
-    if (!options.value.planTypes.includes(plan.value)) {
-      plan.value = options.value.planTypes.includes('plus') ? 'plus' : (options.value.planTypes[0] ?? '')
-    }
-    if (!options.value.groups.some(item => item.id === group.value)) group.value = ''
+    const result = await getOptions()
+    options.value = result
+    groupIds.value = groupIds.value.filter(id => result.groups.some(group => group.id === id))
+    const availablePlans = planTypes.value.filter(plan => result.planTypes.includes(plan))
+    const defaultPlan = result.planTypes.includes('plus') ? 'plus' : result.planTypes[0]
+    planTypes.value = availablePlans.length || !defaultPlan ? availablePlans : [defaultPlan]
   }
   catch (error) {
     options.value = undefined
@@ -49,10 +52,10 @@ async function query() {
   clearPreview()
   pending.value = 'query'
   try {
-    const result = await queryPreview(group.value, plan.value, order.value)
+    const result = await queryPreview(groupIds.value, planTypes.value, order.value)
     preview.value = result
     selected.value = result.rows.filter(row => row.suggestedWeight !== null && row.suggestedWeight !== row.currentWeight).map(row => row.id)
-    if (result.rows.length === 0) notice.value = '该分组没有符合套餐的账号'
+    if (result.rows.length === 0) notice.value = '所选分组中没有匹配所选套餐的账号'
     else if (!selected.value.length) notice.value = '当前没有可应用的权重变更'
   }
   catch (error) {
@@ -96,19 +99,24 @@ onMounted(load)
   <main class="panel">
     <div class="toolbar">
       <template v-if="options">
-        <div class="field">
-          <label for="account-group">账号分组</label>
-          <select id="account-group" v-model="group" :disabled="Boolean(pending)" @change="clearPreview">
-            <option disabled value="">选择分组</option>
-            <option v-for="item in options.groups" :key="item.id" :value="item.id">{{ item.name }}</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="account-plan">套餐</label>
-          <select id="account-plan" v-model="plan" class="plan" :disabled="Boolean(pending)" @change="clearPreview">
-            <option v-for="item in options.planTypes" :key="item" :value="item">{{ item }}</option>
-          </select>
-        </div>
+        <MultiSelect
+          v-model="groupIds"
+          label="账号分组"
+          placeholder="选择分组"
+          :options="options.groups"
+          :disabled="Boolean(pending)"
+          select-all
+          @update:model-value="clearPreview"
+        />
+        <MultiSelect
+          v-model="planTypes"
+          class="plan"
+          label="订阅套餐"
+          placeholder="选择套餐"
+          :options="planOptions"
+          :disabled="Boolean(pending)"
+          @update:model-value="clearPreview"
+        />
         <div class="field">
           <label for="rank-order">排序依据</label>
           <select id="rank-order" v-model="order" :disabled="Boolean(pending)" @change="clearPreview">

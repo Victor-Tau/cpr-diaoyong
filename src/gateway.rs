@@ -1,8 +1,9 @@
 //! 通过宿主 HTTP 分派查询账号和订阅，并提交仅包含权重的批量更新
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use chrono::{DateTime, Utc};
+use futures_util::{StreamExt, stream};
 use gateway_plugin_sdk::{
     call::middleware::{MiddlewareHeader, http::Version},
     client::{HostClient, HttpBody, HttpFrame, HttpRequest},
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 const PAGE_SIZE: &str = "100";
+const GROUP_CONCURRENCY: usize = 4;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const ACCOUNT_PATH: &str = "/api/admin/accounts";
 const PLUGIN_INSTANCES: &str = "/api/admin/plugins/instances";
@@ -59,6 +61,44 @@ pub(crate) struct Account {
     pub(crate) capabilities: Capabilities,
     pub(crate) enabled: bool,
     pub(crate) weight: u16,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct AccountSelection {
+    pub(crate) accounts: BTreeMap<String, Account>,
+    group_members: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl AccountSelection {
+    fn include_group(
+        &mut self,
+        group_id: &str,
+        accounts: Vec<Account>,
+        plan_types: &BTreeSet<String>,
+    ) -> Result<(), GatewayError> {
+        let members = self.group_members.entry(group_id.to_owned()).or_default();
+        for account in accounts.into_iter().filter(|account| {
+            account.plan_type.as_deref().is_some_and(|value| {
+                plan_types
+                    .iter()
+                    .any(|plan| value.eq_ignore_ascii_case(plan))
+            })
+        }) {
+            if !members.insert(account.id.clone()) {
+                return Err(GatewayError("查询期间分组成员发生变化，请重新查询".into()));
+            }
+            match self.accounts.entry(account.id.clone()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(account);
+                }
+                Entry::Occupied(entry) if entry.get() != &account => {
+                    return Err(GatewayError("查询期间账号资料发生变化，请重新查询".into()));
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -220,27 +260,28 @@ pub(crate) async fn groups(host: &HostClient) -> Result<Vec<Group>, GatewayError
 
 pub(crate) async fn accounts(
     host: &HostClient,
-    group_id: &str,
-    plan_type: &str,
-) -> Result<BTreeMap<String, Account>, GatewayError> {
-    let accounts: Vec<Account> = pages(
-        host,
-        ACCOUNT_PATH,
-        &[("provider", "openai"), ("groupId", group_id)],
-    )
-    .await?;
-    let mut matching = BTreeMap::new();
-    for account in accounts.into_iter().filter(|account| {
-        account
-            .plan_type
-            .as_deref()
-            .is_some_and(|value| value.eq_ignore_ascii_case(plan_type))
-    }) {
-        if matching.insert(account.id.clone(), account).is_some() {
-            return Err(GatewayError("查询期间分组成员发生变化，请重新查询".into()));
-        }
+    group_ids: &BTreeSet<String>,
+    plan_types: &BTreeSet<String>,
+) -> Result<AccountSelection, GatewayError> {
+    let queries: Vec<_> = group_ids
+        .iter()
+        .map(|group_id| async move {
+            let accounts = pages(
+                host,
+                ACCOUNT_PATH,
+                &[("provider", "openai"), ("groupId", group_id.as_str())],
+            )
+            .await?;
+            Ok::<_, GatewayError>((group_id, accounts))
+        })
+        .collect();
+    let mut groups = stream::iter(queries).buffer_unordered(GROUP_CONCURRENCY);
+    let mut selection = AccountSelection::default();
+    while let Some(result) = groups.next().await {
+        let (group_id, accounts) = result?;
+        selection.include_group(group_id, accounts, plan_types)?;
     }
-    Ok(matching)
+    Ok(selection)
 }
 
 pub(crate) async fn subscription(
@@ -294,6 +335,77 @@ pub(crate) async fn update_weight(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn account(id: &str, plan_type: &str) -> Account {
+        serde_json::from_value(json!({
+            "id": id,
+            "name": id,
+            "planType": plan_type,
+            "capabilities": { "subscription": true },
+            "enabled": true,
+            "weight": 40,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn combines_matching_plans_and_tracks_members_of_each_group() {
+        let plans = BTreeSet::from(["plus".into(), "pro".into()]);
+        let selection = |second_group| {
+            let mut selection = AccountSelection::default();
+            selection
+                .include_group(
+                    "group_a",
+                    vec![account("plus", "Plus"), account("other", "team")],
+                    &plans,
+                )
+                .unwrap();
+            selection
+                .include_group("group_b", second_group, &plans)
+                .unwrap();
+            selection
+        };
+
+        let preview = selection(vec![account("plus", "Plus"), account("pro", "pro")]);
+        let current = selection(vec![account("pro", "pro")]);
+        assert_eq!(
+            preview
+                .accounts
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["plus", "pro"]
+        );
+        assert_eq!(current.accounts, preview.accounts);
+        assert_ne!(current, preview);
+    }
+
+    #[test]
+    fn rejects_duplicate_pages_and_conflicting_accounts_across_groups() {
+        let plans = BTreeSet::from(["plus".into()]);
+        let mut selection = AccountSelection::default();
+        assert!(
+            selection
+                .include_group(
+                    "group_a",
+                    vec![account("id", "plus"), account("id", "plus")],
+                    &plans
+                )
+                .is_err()
+        );
+
+        let mut selection = AccountSelection::default();
+        selection
+            .include_group("group_a", vec![account("id", "plus")], &plans)
+            .unwrap();
+        let mut updated = account("id", "plus");
+        updated.weight = 50;
+        assert!(
+            selection
+                .include_group("group_b", vec![updated], &plans)
+                .is_err()
+        );
+    }
 
     #[test]
     fn quota_observation_does_not_change_the_account_snapshot() {

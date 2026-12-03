@@ -15,13 +15,13 @@ use gateway_plugin_sdk::{
     },
     client::{HostClient, TypedCall, TypedReply},
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::{
-    gateway::{self, Account, GatewayError, Group, Subscription},
+    gateway::{self, Account, AccountSelection, GatewayError, Group, Subscription},
     ranking::{self, Order, Status, WeightPolicy},
 };
 
@@ -110,9 +110,28 @@ impl Default for Configuration {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PreviewRequest {
-    group_id: String,
-    plan_type: String,
+    #[serde(alias = "groupId", deserialize_with = "deserialize_selection")]
+    group_ids: BTreeSet<String>,
+    #[serde(alias = "planType", deserialize_with = "deserialize_selection")]
+    plan_types: BTreeSet<String>,
     order: Order,
+}
+
+fn deserialize_selection<'de, D>(deserializer: D) -> Result<BTreeSet<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Selection {
+        Single(String),
+        Multiple(BTreeSet<String>),
+    }
+
+    Ok(match Selection::deserialize(deserializer)? {
+        Selection::Single(value) => BTreeSet::from([value]),
+        Selection::Multiple(values) => values,
+    })
 }
 
 #[derive(Deserialize)]
@@ -126,7 +145,7 @@ struct Preview {
     created_at: Instant,
     valid_until: Option<DateTime<Utc>>,
     request: PreviewRequest,
-    accounts: BTreeMap<String, Account>,
+    selection: AccountSelection,
     weights: BTreeMap<String, u16>,
 }
 
@@ -315,18 +334,6 @@ impl App {
         })))
     }
 
-    async fn available_group(&self, host: &HostClient, group_id: &str) -> Result<(), ApiError> {
-        if !self
-            .available_groups(host)
-            .await?
-            .iter()
-            .any(|group| group.id == group_id)
-        {
-            return Err(ApiError::new(409, "该分组已停用、删除或移出配置范围"));
-        }
-        Ok(())
-    }
-
     async fn query_account<'a>(
         &self,
         host: &HostClient,
@@ -356,12 +363,19 @@ impl App {
         let weight_policy = self
             .weight_policy
             .map_err(|message| ApiError::new(400, message))?;
-        if !self.plan_types.contains(&request.plan_type) {
-            return Err(ApiError::new(400, "该套餐不在插件配置范围内"));
+        if request.group_ids.is_empty() || request.plan_types.is_empty() {
+            return Err(ApiError::new(400, "请选择账号分组和订阅套餐"));
         }
-        self.available_group(host, &request.group_id).await?;
-        let accounts = gateway::accounts(host, &request.group_id, &request.plan_type).await?;
-        let queries: Vec<_> = accounts
+        if request
+            .plan_types
+            .iter()
+            .any(|plan| !self.plan_types.contains(plan))
+        {
+            return Err(ApiError::new(400, "所选套餐不在插件配置范围内"));
+        }
+        let selection = self.selected_accounts(host, &request).await?;
+        let queries: Vec<_> = selection
+            .accounts
             .values()
             .map(|account| self.query_account(host, account))
             .collect();
@@ -399,11 +413,31 @@ impl App {
                 created_at: Instant::now(),
                 valid_until,
                 request,
-                accounts,
+                selection,
                 weights,
             },
         );
         Ok(ok(body))
+    }
+
+    async fn selected_accounts(
+        &self,
+        host: &HostClient,
+        request: &PreviewRequest,
+    ) -> Result<AccountSelection, ApiError> {
+        let available_groups: BTreeSet<_> = self
+            .available_groups(host)
+            .await?
+            .into_iter()
+            .map(|group| group.id)
+            .collect();
+        if !request.group_ids.is_subset(&available_groups) {
+            return Err(ApiError::new(
+                409,
+                "所选分组中有分组已停用、删除或移出配置范围",
+            ));
+        }
+        Ok(gateway::accounts(host, &request.group_ids, &request.plan_types).await?)
     }
 
     async fn apply(&self, host: &HostClient, request: ApplyRequest) -> Result<Response, ApiError> {
@@ -431,11 +465,8 @@ impl App {
             batches.entry(*weight).or_default().push(account_id);
         }
 
-        self.available_group(host, &preview.request.group_id)
-            .await?;
-        let current =
-            gateway::accounts(host, &preview.request.group_id, &preview.request.plan_type).await?;
-        if current != preview.accounts || !preview.is_valid() {
+        let current = self.selected_accounts(host, &preview.request).await?;
+        if current != preview.selection || !preview.is_valid() {
             return Err(ApiError::new(
                 409,
                 "账号资料、分组成员、权重或订阅状态已变化，请重新查询",
@@ -455,5 +486,37 @@ impl App {
             }
         }
         Ok(ok(json!({ "applied": applied })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_accepts_multiple_groups_and_plans_and_legacy_selections() {
+        let request: PreviewRequest = serde_json::from_value(json!({
+            "groupIds": ["group_a", "group_b", "group_a"],
+            "planTypes": ["plus", "pro"],
+            "order": "startsAt",
+        }))
+        .unwrap();
+        assert_eq!(
+            request.group_ids,
+            BTreeSet::from(["group_a".into(), "group_b".into()])
+        );
+        assert_eq!(
+            request.plan_types,
+            BTreeSet::from(["plus".into(), "pro".into()])
+        );
+
+        let request: PreviewRequest = serde_json::from_value(json!({
+            "groupId": "group_a",
+            "planType": "plus",
+            "order": "startsAt",
+        }))
+        .unwrap();
+        assert_eq!(request.group_ids, BTreeSet::from(["group_a".into()]));
+        assert_eq!(request.plan_types, BTreeSet::from(["plus".into()]));
     }
 }

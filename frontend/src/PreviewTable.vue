@@ -22,6 +22,7 @@ const labels: Record<Status, string> = {
         <tr>
           <th scope="col">应用</th>
           <th scope="col">账号</th>
+          <th scope="col">订阅套餐</th>
           <th scope="col">订阅开始</th>
           <th scope="col">订阅到期</th>
           <th scope="col">当前权重</th>
@@ -46,6 +47,7 @@ const labels: Record<Status, string> = {
             {{ row.label }}
             <small v-if="row.id !== row.label" class="account-id">{{ row.id }}</small>
           </th>
+          <td class="plan">{{ row.planType ?? '—' }}</td>
           <td>{{ row.startsAt ?? '—' }}</td>
           <td>{{ row.expiresAt ?? '—' }}</td>
           <td>{{ row.currentWeight }}</td>

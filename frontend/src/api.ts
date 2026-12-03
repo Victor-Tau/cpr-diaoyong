@@ -46,6 +46,7 @@ export type Status = 'active' | 'initial' | 'expired' | 'unknown' | 'excluded' |
 export interface Row {
   id: string
   label: string
+  planType: string | null
   currentWeight: number
   suggestedWeight: number | null
   startsAt: string | null
@@ -78,8 +79,8 @@ export const getOptions = () => request<Options>('options')
 export const getSettings = () => request<Settings>('settings')
 export const saveSettings = (settings: Settings) => request<{ changed: boolean }>('settings', settings)
 
-export const queryPreview = (groupId: string, planType: string, order: Order) =>
-  request<Preview>('preview', { groupId, planType, order })
+export const queryPreview = (groupIds: string[], planTypes: string[], order: Order) =>
+  request<Preview>('preview', { groupIds, planTypes, order })
 
 export const applyPreview = (previewId: string, accountIds: string[]) =>
   request<{ applied: number }>('apply', { previewId, accountIds })
