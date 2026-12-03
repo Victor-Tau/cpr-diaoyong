@@ -18,6 +18,8 @@ jobs:
       SDK_REV: 6900da36eedb3099d43c8c9bf5b8b97d82d15688
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
